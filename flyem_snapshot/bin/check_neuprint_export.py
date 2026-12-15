@@ -67,6 +67,16 @@ FORBIDDEN_IN_NAME = set(',:"\r\n')
 
 DEFAULT_LABEL_ROWS = 200_000
 
+# The :Meta row holds roiInfo and roiHierarchy as single JSON fields, and on a
+# dataset with thousands of ROIs they outgrow the csv module's default limit
+# of 131,072 characters per field (male-cns: 905,995 for roiInfo). Reading
+# such a row raises `_csv.Error: field larger than field limit`, which ended
+# this check with a traceback before it had checked anything past the Meta
+# CSV. The export is valid -- the limit is this reader's, not neo4j-admin's --
+# so lift it. (2**31 - 1 rather than sys.maxsize, which overflows a C long on
+# some platforms.)
+csv.field_size_limit(2**31 - 1)
+
 
 class Checker:
     """Collects pass/fail lines the way check-neuprint-snapshot does, so the
