@@ -571,6 +571,25 @@ IDX_PROPS=$(q "SHOW INDEXES YIELD labelsOrTypes, properties, entityType, type
                WHERE entityType = 'NODE' AND type = 'RANGE' AND '${DS}_Segment' IN labelsOrTypes
                RETURN properties[0];" | sort -u)
 
+# Which Segment properties did the snapshot's own index script ask to have
+# indexed? The host copies create-indexes.cypher in when it can find it. Not
+# every ROI is in there: neuprint.indexes.exclude-roisets leaves whole
+# roi-sets out, so this list -- not Meta.roiInfo -- says which ROIs were meant
+# to get an index. Matched as a fixed string, since a dataset name is free to
+# contain characters a regex would interpret.
+SCRIPT_IDX_PROPS=""
+if [[ -n "${INDEX_SCRIPT:-}" && -r "${INDEX_SCRIPT}" ]]; then
+    SCRIPT_IDX_PROPS=$(awk -v pre="CREATE INDEX FOR (n:\`${DS}_Segment\`) ON (n.\`" '
+        index($0, pre) == 1 {
+            s = substr($0, length(pre) + 1)
+            sub(/`\);[ \t\r]*$/, "", s)
+            print s
+        }' "${INDEX_SCRIPT}" | sort -u | sed '/^$/d')
+    info "create-indexes.cypher asks for $(grep -c . <<<"${SCRIPT_IDX_PROPS}") Segment property indexes"
+else
+    info "no create-indexes.cypher found beside this database"
+fi
+
 # An index on a label no node carries is invisible by every other measure:
 # state ONLINE, populationPercent 100.0, and zero nodes behind it -- the same
 # shape as the ROI property-name mismatch this suite already guards against,
@@ -630,6 +649,11 @@ META_ROIS=$(q "MATCH (m:\`${DS}_Meta\`)
                UNWIND keys(apoc.convert.fromJsonMap(m.roiInfo)) AS r
                RETURN DISTINCT r;" | sort -u | sed '/^$/d')
 
+# The ROIs with a Segment index behind them, and the ones without. Set below;
+# the index-usability section reads both.
+INDEXED_ROIS=""
+UNINDEXED_ROIS=""
+
 if [[ -z "${META_ROIS}" ]]; then
     # Two different faults with two different fixes, so say which. This query
     # only asks whether the function is installed; it executes nothing.
@@ -650,26 +674,55 @@ else
         echo "${MISSING}" | head -10 | sed 's/^/          /'
     fi
 
-    # Every ROI the Meta node advertises should have a Segment index backing it.
+    # Every ROI the index script covers should have a Segment index backing it.
     # This is deterministic, unlike asking whether the planner *chooses* that
     # index for a given query -- that is a cost decision based on selectivity,
     # and a label scan is legitimately cheaper for an ROI covering a large
     # fraction of Segments.
-    MISSING_IDX=$(comm -23 <(echo "${META_ROIS}") <(echo "${IDX_PROPS}") | sed '/^$/d')
-    if [[ -z "${MISSING_IDX}" ]]; then
+    #
+    # An ROI the script leaves out is unindexed on purpose, not a fault. On
+    # male-cns that is 5,212 of the 5,619 ROIs Meta advertises: the optic lobe
+    # column roi-sets are listed under neuprint.indexes.exclude-roisets.
+    # Asserting an index for every advertised ROI reported all of them as
+    # missing.
+    INDEXED_ROIS=$(comm -12 <(echo "${META_ROIS}") <(echo "${IDX_PROPS}") | sed '/^$/d')
+    UNINDEXED_ROIS=$(comm -23 <(echo "${META_ROIS}") <(echo "${IDX_PROPS}") | sed '/^$/d')
+    if [[ -z "${UNINDEXED_ROIS}" ]]; then
         ok "every ROI in Meta.roiInfo has a Segment index"
+    elif [[ -n "${SCRIPT_IDX_PROPS}" ]]; then
+        MISSING_IDX=$(comm -12 <(echo "${UNINDEXED_ROIS}") <(echo "${SCRIPT_IDX_PROPS}") | sed '/^$/d')
+        if [[ -z "${MISSING_IDX}" ]]; then
+            ok "every ROI that create-indexes.cypher indexes has a Segment index ($(grep -c . <<<"${INDEXED_ROIS}") ROIs)"
+        else
+            bad "ROIs that create-indexes.cypher indexes but the database does not: $(echo "${MISSING_IDX}" | wc -l | tr -d ' ')"
+            echo "${MISSING_IDX}" | head -10 | sed 's/^/          /'
+        fi
+        BY_DESIGN=$(comm -23 <(echo "${UNINDEXED_ROIS}") <(echo "${SCRIPT_IDX_PROPS}") | sed '/^$/d')
+        if [[ -n "${BY_DESIGN}" ]]; then
+            info "ROIs left unindexed by configuration: $(echo "${BY_DESIGN}" | wc -l | tr -d ' ') (not in create-indexes.cypher)"
+        fi
     else
-        bad "ROIs in Meta.roiInfo with no Segment index: $(echo "${MISSING_IDX}" | wc -l | tr -d ' ')"
-        echo "${MISSING_IDX}" | head -10 | sed 's/^/          /'
+        # No index script to consult, so there is no telling a deliberate
+        # exclusion from an index that failed to build. Worth a look, but not
+        # grounds to fail a database on.
+        warn "$(echo "${UNINDEXED_ROIS}" | wc -l | tr -d ' ') ROIs in Meta.roiInfo have no Segment index, and no create-indexes.cypher was found to say whether that is intended"
+        echo "${UNINDEXED_ROIS}" | head -10 | sed 's/^/          /'
     fi
 
     # Informational only: report whether the planner picks an index seek for a
     # ROI whose name contains characters that naive sanitizing would rewrite.
     # A scan here is not a failure -- see above.
-    TRICKY=$(echo "${META_ROIS}" | grep -F '(' | head -1 || true)
+    #
+    # Taken from the indexed ROIs: for one with no index the answer is a scan
+    # by construction, and counting it costs a pass over every Segment.
+    TRICKY=$(echo "${INDEXED_ROIS}" | grep -F '(' | head -1 || true)
     if [[ -n "${TRICKY}" ]]; then
         TRICKY_N=$(q "MATCH (n:\`${DS}_Segment\`) WHERE n.\`${TRICKY}\` = true RETURN count(n);")
-        PLAN=$(${CS} -d "${NEO4J_DB}" "EXPLAIN MATCH (n:\`${DS}_Segment\`) WHERE n.\`${TRICKY}\` = true RETURN count(n);" 2>&1)
+        # --format verbose, because the plan's operators are what is read
+        # here. With its output piped, cypher-shell defaults to the plain
+        # format, which prints an EXPLAIN's summary and no operators -- so
+        # this line reported a scan whatever the plan was.
+        PLAN=$(${CS} -d "${NEO4J_DB}" --format verbose "EXPLAIN MATCH (n:\`${DS}_Segment\`) WHERE n.\`${TRICKY}\` = true RETURN count(n);" 2>&1)
         if grep -q 'NodeIndexSeek' <<<"${PLAN}"; then
             info "planner uses NodeIndexSeek for ROI '${TRICKY}' (${TRICKY_N} segments)"
         else
@@ -686,8 +739,16 @@ echo "=============================================================="
 # Whether the planner *chooses* an index is a cost decision we must not assert
 # on -- a scan is legitimately cheaper for an ROI covering many Segments.
 # Whether an index *can* be used is a different question, and it is testable:
-# an index hint either resolves or neo4j raises an error. So force every ROI
-# index with a hint; a missing, broken or inapplicable index then fails loudly.
+# force every ROI index with a hint, so each query has to read through its
+# index, and a broken or inapplicable one fails.
+#
+# Only ROIs that have an index are hinted. A hint naming an index that does
+# not exist is not an error while dbms.cypher.hints_error is at its default of
+# false: the server drops the hint and scans every Segment instead. Hinting
+# every ROI in Meta.roiInfo therefore turned this step, on male-cns, into
+# 5,212 scans of 88 million Segments, and the run hit its 8-hour limit inside
+# it. A missing index is reported by the ROI section above, from the schema
+# alone.
 #
 # Total index reads are snapshotted around that workload as direct evidence the
 # indexes served real reads rather than merely existing.
@@ -698,14 +759,14 @@ HINT_TESTED=0
 HINT_FAILED=0
 HINT_FAILED_NAMES=""
 
-if [[ -n "${META_ROIS}" ]]; then
+if [[ -n "${INDEXED_ROIS}" ]]; then
     HINT_FILE=$(mktemp)
     while IFS= read -r roi; do
         [[ -z "${roi}" ]] && continue
         printf 'MATCH (n:`%s_Segment`) USING INDEX n:`%s_Segment`(`%s`) WHERE n.`%s` = true RETURN count(n);\n' \
             "${DS}" "${DS}" "${roi}" "${roi}" >> "${HINT_FILE}"
         HINT_TESTED=$((HINT_TESTED+1))
-    done <<< "${META_ROIS}"
+    done <<< "${INDEXED_ROIS}"
 
     # Fast path: run all of them through a single cypher-shell. Starting a JVM
     # per query would cost a couple of seconds each, which is minutes over ~100
@@ -732,10 +793,14 @@ if [[ -n "${META_ROIS}" ]]; then
                 HINT_FAILED=$((HINT_FAILED+1))
                 HINT_FAILED_NAMES="${HINT_FAILED_NAMES}${roi}"$'\n'
             fi
-        done <<< "${META_ROIS}"
+        done <<< "${INDEXED_ROIS}"
         printf '\r                                        \r'
     fi
     rm -f "${HINT_FILE}"
+fi
+
+if [[ -n "${UNINDEXED_ROIS}" ]]; then
+    info "not exercised: $(echo "${UNINDEXED_ROIS}" | wc -l | tr -d ' ') ROIs with no index to hint"
 fi
 
 if [[ "${HINT_TESTED}" -eq 0 ]]; then
@@ -1382,6 +1447,24 @@ done
 # open, and it has its own matching default if this were ever missing.
 export APPTAINERENV_NEO4J_DB="${NEO4J_DB}"
 
+# The index script the ingest ran is the record of which Segment properties
+# were meant to be indexed: neuprint.indexes.exclude-roisets can leave whole
+# roi-sets out of it. Hand it to the checks, so an ROI that is unindexed on
+# purpose is not reported as a missing index. The ingest reads the script from
+# the snapshot's neuprint/ directory and leaves a copy in the database's own
+# scripts/ directory. A database deployed on its own has neither, and the
+# checks say so rather than guess.
+INDEX_SCRIPT_SRC=""
+for f in "$(dirname "${NEO4J_DIR}")/neuprint/create-indexes.cypher" \
+         "${NEO4J_DIR}/scripts/create-indexes.cypher"; do
+    if [[ -f "${f}" && -r "${f}" ]]; then
+        INDEX_SCRIPT_SRC="${f}"
+        cp "${f}" "${WORK}/create-indexes.cypher"
+        export APPTAINERENV_INDEX_SCRIPT=/checks/create-indexes.cypher
+        break
+    fi
+done
+
 # Derive expected counts from the exported CSVs. This is the strongest check
 # in the suite: it catches rows the importer skipped as bad entries, which the
 # import-log reconciliation cannot see. neo4j-admin creates exactly one node
@@ -1527,6 +1610,7 @@ fi
 echo "Checking database in: ${NEO4J_DIR}"
 echo "Database:             ${NEO4J_DB}"
 echo "Using image:          ${NEO4J_IMAGE}"
+echo "Index script:         ${INDEX_SCRIPT_SRC:-none found}"
 
 apptainer exec --writable-tmpfs "${NEO4J_IMAGE}" /checks/checks.sh
 APPTAINER_RC=$?
